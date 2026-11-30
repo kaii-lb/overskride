@@ -53,10 +53,30 @@ lazy_static! {
     pub static ref OVERSKRIDE_PROPS: Mutex<OverskrideProperties> = Mutex::new(OverskrideProperties::new());
 }
 
-// U N S A F E T Y
-static mut RSSI_LUT: Option<HashMap<String, i32>> = None;
-pub static mut DEVICES_LUT: Option<HashMap<bluer::Address, String>> = None;
-pub static mut ADAPTERS_LUT: Option<HashMap<String, String>> = None;
+// lookup tables shared between the UI thread and the bluetooth tasks
+pub static DEVICES_LUT: Mutex<Option<HashMap<bluer::Address, String>>> = Mutex::new(None);
+pub static ADAPTERS_LUT: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// Returns the alias of the device at `address`, or "Unknown Device" if it is not in the lookup table.
+pub fn device_alias(address: &bluer::Address) -> String {
+    DEVICES_LUT.lock().unwrap().as_ref()
+        .and_then(|lut| lut.get(address).cloned())
+        .unwrap_or_else(|| "Unknown Device".to_string())
+}
+
+/// Returns the value stored under `key` in the adapters lookup table, or "Unknown Adapter".
+fn adapter_lut_get(key: &str) -> String {
+    ADAPTERS_LUT.lock().unwrap().as_ref()
+        .and_then(|lut| lut.get(key).cloned())
+        .unwrap_or_else(|| "Unknown Adapter".to_string())
+}
+
+/// Returns the alias of the adapter named `name` (e.g. "hci0"), or "Unknown Adapter".
+fn adapter_alias(name: &str) -> String {
+    ADAPTERS_LUT.lock().unwrap().as_ref()
+        .and_then(|lut| lut.iter().find_map(|(alias, adapter_name)| (adapter_name == name).then(|| alias.clone())))
+        .unwrap_or_else(|| "Unknown Adapter".to_string())
+}
 
 mod imp {
     use crate::{
@@ -722,13 +742,9 @@ impl OverskrideWindow {
                         }
                     }
                     Message::RequestPinCode(request) => {
-                        let device: String;
-                        let adapter: String;
-                        unsafe {
-                            device = DEVICES_LUT.clone().unwrap().get(&request.device).unwrap_or(&"Unknown Device".to_string()).to_string();
-                            adapter = ADAPTERS_LUT.clone().unwrap().get(&request.adapter).unwrap_or(&"Unknown Adapter".to_string()).to_string();
-                            OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
-                        }
+                        let device = device_alias(&request.device);
+                        let adapter = adapter_lut_get(&request.adapter);
+                        OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
 
                         let body = device + "has requested pairing on " + adapter.as_str() + ", please enter the correct pin code.";
                         let popup = adw::MessageDialog::new(Some(&clone), Some("Pin Code Requested"), Some(body.as_str()));
@@ -777,11 +793,8 @@ impl OverskrideWindow {
                     }
                     Message::DisplayPinCode(request) => {
                         let pin_code = &request.pincode;
-                        let device: String;
-                        unsafe {
-                            device = DEVICES_LUT.clone().unwrap().get(&request.device).unwrap_or(&"Unknown Device".to_string()).to_string();
-                            OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
-                        }
+                        let device = device_alias(&request.device);
+                        OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
 
                         let body = "Please enter this pin code on ".to_string() + device.as_str();
                         let popup = adw::MessageDialog::new(Some(&clone), None, Some(body.as_str()));
@@ -798,13 +811,9 @@ impl OverskrideWindow {
                             });
                     }
                     Message::RequestPassKey(request) => {
-                        let device: String;
-                        let adapter: String;
-                        unsafe {
-                            device = DEVICES_LUT.clone().unwrap().get(&request.device).unwrap_or(&"Unknown Device".to_string()).to_string();
-                            adapter = ADAPTERS_LUT.clone().unwrap().get(&request.adapter).unwrap_or(&"Unknown Adapter".to_string()).to_string();
-                            OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
-                        }
+                        let device = device_alias(&request.device);
+                        let adapter = adapter_lut_get(&request.adapter);
+                        OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
 
                         let body = device + "has requested pairing on " + adapter.as_str() + ", please enter the correct pass key.";
                         let popup = adw::MessageDialog::new(Some(&clone), Some("Pass Key Requested"), Some(body.as_str()));
@@ -858,11 +867,8 @@ impl OverskrideWindow {
                     }
                     Message::DisplayPassKey(request) => {
                         let pin_code = &request.passkey;
-                        let device: String;
-                        unsafe {
-                            device = DEVICES_LUT.clone().unwrap().get(&request.device).unwrap_or(&"Unknown Device".to_string()).to_string();
-                            OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
-                        }
+                        let device = device_alias(&request.device);
+                        OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
 
                         if clone.imp().display_pass_key_dialog.borrow().clone().is_some() {
                             let dialog = clone.imp().display_pass_key_dialog.borrow().clone().unwrap();
@@ -886,26 +892,10 @@ impl OverskrideWindow {
                         }
                     }
                     Message::RequestConfirmation(request) => {
-                        let device: String;
-                        let adapter: String;
                         let passkey = &request.passkey.to_string();
-                        unsafe {
-                            OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
-                            device = DEVICES_LUT.clone().unwrap().get(&request.device).unwrap_or(&"Unknown Device".to_string()).to_string();
-                            let mut holder = String::new();
-                            for key in ADAPTERS_LUT.clone().unwrap().keys() {
-                                if let Some(pair) = ADAPTERS_LUT.clone().unwrap().get_key_value(key) {
-                                    if pair.1 == &request.adapter {
-                                        holder = pair.0.to_string();
-                                    }
-                                }
-                            }
-                            if holder.is_empty() {
-                                adapter = "Unknown Adapter".to_string();
-                            } else {
-                                adapter = holder;
-                            }
-                        }
+                        OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
+                        let device = device_alias(&request.device);
+                        let adapter = adapter_alias(&request.adapter);
 
                         let body = "Is this the right code for ".to_string() + device.as_str() + " on " + adapter.as_str();
                         let popup = adw::MessageDialog::new(Some(&clone), Some("Pairing Request"), None);
@@ -944,13 +934,9 @@ impl OverskrideWindow {
                         });
                     }
                     Message::RequestAuthorization(request) => {
-                        let device: String;
-                        let adapter: String;
-                        unsafe {
-                            device = DEVICES_LUT.clone().unwrap().get(&request.device).unwrap_or(&"Unknown Device".to_string()).to_string();
-                            adapter = ADAPTERS_LUT.clone().unwrap().get(&request.adapter).unwrap_or(&"Unknown Adapter".to_string()).to_string();
-                            OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
-                        }
+                        let device = device_alias(&request.device);
+                        let adapter = adapter_lut_get(&request.adapter);
+                        OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
 
                         let body = "Is `".to_string() + device.as_str() + "` on `" + adapter.as_str() + "` allowed to pair?";
                         let popup = adw::MessageDialog::new(Some(&clone), Some("Pairing Request"), None);
@@ -982,15 +968,9 @@ impl OverskrideWindow {
                         });
                     }
                     Message::AuthorizeService(request) => {
-                        let device: String;
-                        let adapter: String;
-                        unsafe {
-                            OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
-                            device = DEVICES_LUT.clone().unwrap().get(&request.device).unwrap_or(&"Unknown Device".to_string()).to_string();
-                            adapter = ADAPTERS_LUT.clone().unwrap().iter()
-                                .find_map(|(key, val)| if val == &request.adapter { Some(key) } else { None })
-                                .unwrap_or(&"Unknown Adapter".to_string()).to_string();
-                        }
+                        OVERSKRIDE_PROPS.lock().unwrap().displaying_dialog = true;
+                        let device = device_alias(&request.device);
+                        let adapter = adapter_alias(&request.adapter);
 
                         let service_id = match bluer::id::Service::try_from(request.service) {
                             Ok(name) => {
@@ -2005,54 +1985,51 @@ impl OverskrideWindow {
     async fn pre_setup(&self, sender: Sender<Message>) -> bluer::Result<()> {
         let settings = self.imp().settings.get().unwrap();
 
-        unsafe {
-            // makes a new sender, devices lut, rssi lut, and updates the current adapter name in gsettings
-            OVERSKRIDE_PROPS.lock().unwrap().sender = Some(sender.clone());
-            DEVICES_LUT = Some(HashMap::new());
-            RSSI_LUT = Some(HashMap::new());
-            let name = settings.string("current-adapter-name").to_string();
-            let session = bluer::Session::new().await?;
+        // makes a new sender, devices lut, and updates the current adapter name in gsettings
+        OVERSKRIDE_PROPS.lock().unwrap().sender = Some(sender.clone());
+        *DEVICES_LUT.lock().unwrap() = Some(HashMap::new());
+        let name = settings.string("current-adapter-name").to_string();
+        let session = bluer::Session::new().await?;
 
-            // if current adapter doesn't exist, get the default adapter instead (first run/error stuff)
-            if name.is_empty() {
-                let adapter = session.default_adapter().await?;
-                OVERSKRIDE_PROPS.lock().unwrap().current_adapter = adapter.name().to_string();
-                OVERSKRIDE_PROPS.lock().unwrap().name = adapter.name().to_string();
+        // if current adapter doesn't exist, get the default adapter instead (first run/error stuff)
+        if name.is_empty() {
+            let adapter = session.default_adapter().await?;
+            OVERSKRIDE_PROPS.lock().unwrap().current_adapter = adapter.name().to_string();
+            OVERSKRIDE_PROPS.lock().unwrap().name = adapter.name().to_string();
 
-                let current_adapter = adapter.name().to_string();
-                settings
-                    .set_string("current-adapter-name", current_adapter.as_str())
-                    .expect("cannot set default adapter at start");
-                settings
-                    .set_string("original-adapter-name", current_adapter.as_str())
-                    .expect("cannot set original adapter at start");
-            } else {
-                OVERSKRIDE_PROPS.lock().unwrap().current_adapter = name.clone();
-            }
-
-            let mut lut = HashMap::new();
-
-            let adapter = session.adapter(OVERSKRIDE_PROPS.lock().unwrap().current_adapter.clone().as_str())?;
-            let alias = adapter.alias().await?;
-            println!("startup alias is: {}\n", alias);
-            self.imp()
-                .timeout_time_adjustment
-                .get()
-                .set_value(adapter.discoverable_timeout().await?.into());
-
-            lut.insert(alias.to_string(), OVERSKRIDE_PROPS.lock().unwrap().current_adapter.to_string());
-            // update available adapters lut
-            ADAPTERS_LUT = Some(lut);
-
-            // start the bluetooth and obex agents in separate threads, so they're always available to receive input
-            let clone = sender.clone();
-            std::thread::spawn(move || {
-                register_obex_agent(clone.clone()).expect("cannot register obex agent");
-            });
-            std::thread::spawn(move || {
-                register_bluetooth_agent(sender.clone()).expect("cannot register bluetooth agent");
-            });
+            let current_adapter = adapter.name().to_string();
+            settings
+                .set_string("current-adapter-name", current_adapter.as_str())
+                .expect("cannot set default adapter at start");
+            settings
+                .set_string("original-adapter-name", current_adapter.as_str())
+                .expect("cannot set original adapter at start");
+        } else {
+            OVERSKRIDE_PROPS.lock().unwrap().current_adapter = name.clone();
         }
+
+        let mut lut = HashMap::new();
+
+        let adapter = session.adapter(OVERSKRIDE_PROPS.lock().unwrap().current_adapter.clone().as_str())?;
+        let alias = adapter.alias().await?;
+        println!("startup alias is: {}\n", alias);
+        self.imp()
+            .timeout_time_adjustment
+            .get()
+            .set_value(adapter.discoverable_timeout().await?.into());
+
+        lut.insert(alias.to_string(), OVERSKRIDE_PROPS.lock().unwrap().current_adapter.to_string());
+        // update available adapters lut
+        *ADAPTERS_LUT.lock().unwrap() = Some(lut);
+
+        // start the bluetooth and obex agents in separate threads, so they're always available to receive input
+        let clone = sender.clone();
+        std::thread::spawn(move || {
+            register_obex_agent(clone.clone()).expect("cannot register obex agent");
+        });
+        std::thread::spawn(move || {
+            register_bluetooth_agent(sender.clone()).expect("cannot register bluetooth agent");
+        });
 
         Ok(())
     }
@@ -2109,12 +2086,8 @@ async fn add_child_row(device: bluer::Device) -> bluer::Result<DeviceActionRow> 
     child_row.set_row_rssi(rssi);
 
     // update the device lookup table with the new info
-    unsafe {
-        let mut devices_lut = DEVICES_LUT.clone().unwrap();
+    if let Some(devices_lut) = DEVICES_LUT.lock().unwrap().as_mut() {
         devices_lut.insert(address, name.clone());
-        //println!("lut (add) is: {:?}", devices_lut);
-        DEVICES_LUT = Some(devices_lut);
-        //println!("big lut (add) is: {:?}", DEVICES_LUT.clone());
     }
 
     let sender = props.sender.clone().unwrap();

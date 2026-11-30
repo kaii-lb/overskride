@@ -4,7 +4,7 @@ use futures::{pin_mut, stream::SelectAll, StreamExt};
 use tokio_util::sync::CancellationToken;
 use uuid::uuid;
 
-use crate::{message::Message, window::{DEVICES_LUT}, agent::wait_for_dialog_exit, audio_profiles::AudioProfiles, battery::CANCEL_BATTERY_CHECK, services};
+use crate::{message::Message, window::{DEVICES_LUT, device_alias}, agent::wait_for_dialog_exit, audio_profiles::AudioProfiles, services};
 use crate::window::OVERSKRIDE_PROPS;
 
 static mut CANCELLATION_TOKEN: Option<CancellationToken> = None;
@@ -54,9 +54,6 @@ pub async fn set_device_active(address: bluer::Address, sender: Sender<Message>,
     let sender_clone = sender.clone();
     std::thread::spawn(move || {
         let clone = sender_clone.clone();
-        unsafe {
-            CANCEL_BATTERY_CHECK = true;
-        }
         crate::battery::get_battery_for_device(address_string, adapter_string, clone);
     });
 
@@ -132,29 +129,22 @@ pub async fn set_device_trusted(address: bluer::Address, sender: Sender<Message>
 pub async fn set_device_name(address: bluer::Address, name: String, sender: Sender<Message>, adapter_name: String) -> bluer::Result<()> {
 	let adapter = bluer::Session::new().await?.adapter(adapter_name.as_str())?;
 	let device = adapter.device(address)?;
-    let mut lut = unsafe {
-    	DEVICES_LUT.clone().unwrap()
-    };
-
     let set_name = name.trim().to_string();
 
-    for key in lut.keys() {
-		if let Some(pair) = lut.get_key_value(key) {
-			if pair.1.trim() == set_name && pair.0 != &address {
-                sender.send(Message::SetNameValid(false)).await.expect("cannot send message");
-				return Err(bluer::Error { kind: bluer::ErrorKind::AlreadyExists, message: "device-name-exists".to_string() });
-			}
-		}
-	}
+    let name_taken = DEVICES_LUT.lock().unwrap().as_ref().is_some_and(|lut| {
+        lut.iter().any(|(addr, alias)| alias.trim() == set_name && addr != &address)
+    });
+    if name_taken {
+        sender.send(Message::SetNameValid(false)).await.expect("cannot send message");
+        return Err(bluer::Error { kind: bluer::ErrorKind::AlreadyExists, message: "device-name-exists".to_string() });
+    }
 
 
     device.set_alias(set_name).await?;
     let current_alias = device.alias().await?;
 
-    unsafe {
-        lut.remove(&address);
+    if let Some(lut) = DEVICES_LUT.lock().unwrap().as_mut() {
         lut.insert(address, current_alias.clone());
-        DEVICES_LUT = Some(lut);
     }
 
 	sender.send(Message::SwitchName(current_alias, None, address)).await.expect("cannot set device name.");
@@ -197,9 +187,6 @@ pub async fn get_device_properties(address: bluer::Address, sender: Sender<Messa
     let sender_clone = sender.clone();
     std::thread::spawn(move || {
         let clone = sender_clone.clone();
-        unsafe {
-            CANCEL_BATTERY_CHECK = true;
-        }
         crate::battery::get_battery_for_device(address_string, adapter_string, clone);
     });
 
@@ -258,12 +245,8 @@ pub async fn remove_device(address: bluer::Address, sender: Sender<Message>, ada
         println!("removing device...");
         let name = device.alias().await?;
         adapter.remove_device(address).await?;
-        unsafe {
-            let mut devices_lut = DEVICES_LUT.clone().unwrap();
-            if devices_lut.contains_key(&address) {
-                devices_lut.remove(&address);
-                DEVICES_LUT = Some(devices_lut);
-            }
+        if let Some(devices_lut) = DEVICES_LUT.lock().unwrap().as_mut() {
+            devices_lut.remove(&address);
         }
 
         sender.send(Message::RemoveDevice(name, address)).await.expect("can't send message");
@@ -319,11 +302,9 @@ pub async fn get_devices_continuous(sender: Sender<Message>, adapter_name: Strin
 		                if adapter.is_powered().await? {
 	                        let supposed_device = adapter.device(addr);
 
-                            let devices_lut = unsafe {
-                                DEVICES_LUT.clone().unwrap()
-                            };
+                            let already_known = DEVICES_LUT.lock().unwrap().as_ref().is_some_and(|lut| lut.contains_key(&addr));
 
-                            if !devices_lut.contains_key(&addr) {
+                            if !already_known {
                                 if let Ok(added_device) = supposed_device {
 	                                sender.send(Message::AddRow(added_device)).await.expect("cannot send message {}");
 	                                sender.send(Message::UpdateListBoxImage()).await.expect("cannot send message {}");
@@ -344,22 +325,9 @@ pub async fn get_devices_continuous(sender: Sender<Message>, adapter_name: Strin
                     }
                     AdapterEvent::DeviceRemoved(addr) => {
    		                if adapter.is_powered().await? {
-                            let mut devices_lut = unsafe {
-                                DEVICES_LUT.clone().unwrap()
-                            };
-
-                            let device_name = if devices_lut.contains_key(&addr) {
-                                let lut = devices_lut.get(&addr).unwrap().clone();
-                                unsafe {
-                                    devices_lut.remove(&addr);
-                                    DEVICES_LUT = Some(devices_lut);
-                                }
-
-                                lut
-                            }
-                            else {
-                                String::new()
-                            };
+                            let device_name = DEVICES_LUT.lock().unwrap().as_mut()
+                                .and_then(|lut| lut.remove(&addr))
+                                .unwrap_or_default();
 
                             sender_clone.send(Message::RemoveDevice(device_name.clone(), addr)).await.expect("cannot send message");
                             sender_clone.send(Message::UpdateListBoxImage()).await.expect("cannot send message");
@@ -417,14 +385,11 @@ pub async fn get_devices_continuous(sender: Sender<Message>, adapter_name: Strin
                             sender_clone.send(Message::SwitchPage(Some(name.clone()), None)).await.expect("cannot send message");
                         }
                         else {
-                            let hashmap = unsafe {
-                            	DEVICES_LUT.clone().unwrap()
-                            };
+                            let old_alias = DEVICES_LUT.lock().unwrap().as_ref()
+                                .and_then(|lut| lut.get(&addr).cloned())
+                                .unwrap_or_default();
 
-                            let empty = String::new();
-                            let old_alias = hashmap.get(&addr).unwrap_or(&empty);
-
-                            sender_clone.send(Message::SwitchName(name.clone(), Some(old_alias.to_string()), addr)).await.expect("cannot send message");
+                            sender_clone.send(Message::SwitchName(name.clone(), Some(old_alias), addr)).await.expect("cannot send message");
                         }
                     },
                     DeviceProperty::Icon(icon) => {
@@ -436,9 +401,7 @@ pub async fn get_devices_continuous(sender: Sender<Message>, adapter_name: Strin
                         }
                     },
                     DeviceProperty::Rssi(rssi) => {
-                       	let device = unsafe {
-                            DEVICES_LUT.clone().unwrap().get(&addr).unwrap_or(&"Unknown Device".to_string()).to_string()
-                        };
+                       	let device = device_alias(&addr);
                         sender_clone.send(Message::SwitchRssi(device, rssi as i32)).await.expect("cannot send message");
                         sender_clone.send(Message::InvalidateSort()).await.expect("cannot send message");
                     },

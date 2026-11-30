@@ -7,9 +7,13 @@ use dbus::blocking;
 use futures::executor::block_on;
 use crate::message::Message;
 
-pub static mut CANCEL_BATTERY_CHECK: bool = false;
-static mut LAST_ADDRESS: String = String::new();
-static mut PATH: String = String::new();
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// address of the device whose battery is currently watched
+static LAST_ADDRESS: Mutex<String> = Mutex::new(String::new());
+// incremented each time a new device is watched: older threads see the change and stop
+static BATTERY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub trait OrgBluezBattery1 {
     fn percentage(&self) -> Result<u8, dbus::Error>;
@@ -22,71 +26,83 @@ impl<'a, T: blocking::BlockingSender, C: std::ops::Deref<Target=T>> OrgBluezBatt
 }
 
 // if battery state changes, then update the UI
-fn handle_properties_updated(sender: Sender<Message>) {
-    let conn = Connection::new_system().unwrap();
-    let proxy = conn.with_proxy("org.bluez", unsafe {&PATH}, std::time::Duration::from_millis(5000));
-    
+fn handle_properties_updated(path: &str, sender: Sender<Message>) {
+    let Ok(conn) = Connection::new_system() else { return };
+    let proxy = conn.with_proxy("org.bluez", path, std::time::Duration::from_millis(5000));
+
     let reported = if let Ok(val) = proxy.percentage() {
         val as i8
     }
     else {
         -1
     };
-    block_on(sender.send(Message::UpdateBatteryLevel(reported))).expect("cannot send message");
+    let _ = block_on(sender.send(Message::UpdateBatteryLevel(reported)));
 }
 
-/// Gets (and continues getting) the battery level of a device until it is canceled
+/// Gets (and continues getting) the battery level of a device until another device is watched
 pub fn get_battery_for_device(address: String, adapter: String, sender: Sender<Message>) {
-    unsafe {
-        if address == LAST_ADDRESS {
+    let generation = {
+        let mut last = LAST_ADDRESS.lock().unwrap();
+        if *last == address {
             println!("stopped checking battery, last addressed matched");
             return;
         }
-        else {
-            LAST_ADDRESS = address.clone();
-        }
+        *last = address.clone();
+        BATTERY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+    };
+
+    // to get the path to this device make it so the full path is
+    // something like "/org/bluez/hci0/dev_XX_XX_XX_XX_XX_XX"
+    let fixed_address = "dev_".to_string() + &address.replace(':', "_");
+    let path = "/org/bluez/".to_string() + &adapter + "/" + &fixed_address;
+
+    watch_battery(&path, generation, sender);
+
+    // if we stopped on our own (error), forget this address so it can be watched again.
+    // the generation is checked under the lock, as it is only incremented while holding it.
+    let mut last = LAST_ADDRESS.lock().unwrap();
+    if BATTERY_GENERATION.load(Ordering::SeqCst) == generation {
+        last.clear();
     }
+    println!("stopped checking battery");
+}
 
-	// to get the path to this device make it so the full path is 
-	// something like "/org/bluez/dev_XX_XX_XX_XX_XX_XX"
-	let fixed_address = "dev_".to_string() + &address.replace(':', "_");
-	let path = "/org/bluez/".to_string() + &adapter + "/" + &fixed_address;
-	unsafe {
-		PATH = path.clone();
-	}
-	// println!("full path to device is: {}", path);
-
-	let conn = Connection::new_system().unwrap();
+fn watch_battery(path: &str, generation: u64, sender: Sender<Message>) {
+    let conn = match Connection::new_system() {
+        Ok(conn) => conn,
+        Err(err) => {
+            eprintln!("cannot connect to system bus for battery check: {err}");
+            return;
+        }
+    };
     let proxy = conn.with_proxy("org.bluez", path, std::time::Duration::from_millis(5000));
 
     let sender_clone = sender.clone();
-    proxy.match_signal(move |_: PropertiesPropertiesChanged, _: &Connection, _: &dbus::Message| {
-        let clone = sender_clone.clone();
-	    handle_properties_updated(clone);
-	    true
-    }).expect("can't match signal");
+    let path_clone = path.to_string();
+    if let Err(err) = proxy.match_signal(move |_: PropertiesPropertiesChanged, _: &Connection, _: &dbus::Message| {
+        handle_properties_updated(&path_clone, sender_clone.clone());
+        true
+    }) {
+        eprintln!("cannot watch battery of {path}: {err}");
+        return;
+    }
 
     // send a first reported battery to the UI as we don't want to wait for the battery to change to let the user know what it is
-    // as that could take an unreasonably long time with the dbus implementation
-    // should add a fallback (or maybe make this the fallback) with a better get battery method
     let first_reported = if let Ok(val) = proxy.percentage() {
         val as i8
     }
     else {
         -1
     };
-    
-    block_on(sender.send(Message::UpdateBatteryLevel(first_reported))).expect("cannot send message");
-    
-    // get battery till canceled
-    loop {
-        conn.process(std::time::Duration::from_millis(1000)).expect("cannot process battery check request");
-        unsafe {
-            if CANCEL_BATTERY_CHECK && address != LAST_ADDRESS {
-                println!("stopped checking battery");
-                CANCEL_BATTERY_CHECK = false;
-                break;
-            }
+    if block_on(sender.send(Message::UpdateBatteryLevel(first_reported))).is_err() {
+        return;
+    }
+
+    // get battery till another device is watched
+    while BATTERY_GENERATION.load(Ordering::SeqCst) == generation {
+        if let Err(err) = conn.process(std::time::Duration::from_millis(1000)) {
+            eprintln!("battery check of {path} failed: {err}");
+            break;
         }
     }
 }
