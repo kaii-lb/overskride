@@ -75,13 +75,10 @@ pub async fn set_adapter_name(alias: String, adapter_name: String, sender: Sende
     println!("new adapter alias is: {} compared to {}", new_alias, alias);
 
     // update the lut with the new info
-    unsafe {
-        let mut lut = ADAPTERS_LUT.clone().unwrap();
-        let bluetooth_name = adapter.name().to_string();
-
-        lut.remove(&old_alias.clone());
+    let bluetooth_name = adapter.name().to_string();
+    if let Some(lut) = ADAPTERS_LUT.lock().unwrap().as_mut() {
+        lut.remove(&old_alias);
         lut.insert(new_alias.clone(), bluetooth_name);
-        ADAPTERS_LUT = Some(lut);
     }
     sender.send(Message::SwitchAdapterName(new_alias, old_alias)).await.expect("cannot change adapter name.");
 
@@ -117,9 +114,7 @@ pub async fn populate_adapter_expander() -> bluer::Result<HashMap<String, String
         //println!("adapter alias is: {}", alias)
     }
 
-    unsafe {
-        ADAPTERS_LUT = Some(alias_name_hashmap.clone());
-    }
+    *ADAPTERS_LUT.lock().unwrap() = Some(alias_name_hashmap.clone());
 
     Ok(alias_name_hashmap)
 }
